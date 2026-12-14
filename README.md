@@ -5,7 +5,7 @@
 
 > 作者：鍾皓丞（義守大學 資訊工程學系）
 > 開發環境：Keil uVision4 · NUC100SeriesBSP_CMSIS v1.05.003 · NUC1xx-LB_002
-> 版本：v2.2（版本紀錄見 [CHANGELOG.md](CHANGELOG.md)）
+> 版本：v2.3（版本紀錄見 [CHANGELOG.md](CHANGELOG.md)）
 
 ---
 
@@ -20,7 +20,7 @@
 | 隨時回選單 | 按板子上的 SW_INT 按鈕（外部中斷 EINT1），任何時候都能回到開機選單 |
 | 計分 | 4 位七段顯示器：左兩位是電腦／P2，右兩位是玩家／P1（00~99） |
 | 中斷驅動 | Timer0 每 2.5 ms 中斷一次，負責掃描七段顯示器和倒數計時，主程式不用自己做多工 |
-| 硬體 PWM 音效 | 用 PWM4 推動蜂鳴器，落子、錯誤、輸、贏都有不同音效，獲勝時播放勝利音樂 |
+| 音效 | 用 GPIO 輸出方波推動蜂鳴器，落子、錯誤、輸、贏都有不同音效，獲勝時播放勝利音樂 |
 | RGB 狀態燈 | 綠＝輪到玩家、藍＝電腦思考中、紅＝輸了、三色輪流閃＝獲勝 |
 | 連勝紀錄 | GPC12~15 四顆 LED 顯示玩家連勝數（0~4），連勝 4 場有額外音效 |
 | 隱藏密技 | 人機模式下依序按 `5 5 5 2 8 4 6`，下一步不管下哪格都會直接連線獲勝（雙人模式無效） |
@@ -32,7 +32,7 @@
 | 3×3 Keypad | GPA0~GPA5 | 按鍵 1~9 對應棋盤九格 |
 | LCD 128×64 | SPI3 | 圖形化棋盤與狀態文字 |
 | 七段顯示器 ×4 | GPE0~7（段）、GPC4~7（位） | 雙方分數 |
-| 蜂鳴器 | GPB11（PWM4） | 音效與音樂 |
+| 蜂鳴器 | GPB11 | 音效與音樂（Low = 響） |
 | RGB LED | GPA12~GPA14 | 回合／結果狀態 |
 | LED ×4 | GPC12~GPC15 | 玩家連勝數 |
 | SW_INT 按鈕 | GPB15（EINT1） | 回到開機選單 |
@@ -51,7 +51,7 @@
 
 ```mermaid
 flowchart TD
-    A[開機：初始化 LCD / Keypad / PWM / LED / Timer0 / EINT1] --> B[選單：1 人機 / 2 雙人 / 3 分數歸零]
+    A[開機：初始化 LCD / Keypad / 蜂鳴器 / LED / Timer0 / EINT1] --> B[選單：1 人機 / 2 雙人 / 3 分數歸零]
     B -- 1 人機 --> B2[選難度：EASY / NORMAL / HARD]
     B2 --> C[開新局，先手輪替]
     B -- 2 雙人 --> C
@@ -80,10 +80,10 @@ flowchart TD
 
 | 區塊 | 主要函式 | 說明 |
 |---|---|---|
-| Framebuffer 繪圖 | `fb_set_pixel` `fb_draw_line` `fb_draw_char` `draw_big_x` `draw_big_o` | 在記憶體裡畫好整個畫面，再用 `draw_LCD()` 一次送到 LCD |
-| 七段顯示器與倒數 | `TMR0_IRQHandler` `Init_Timer0` `update_score` `start_turn_timer` | 中斷裡每次只亮一顆七段，並每秒遞減倒數秒數 |
+| Framebuffer 繪圖 | `fb_set_pixel` `fb_draw_line` `fb_draw_char` `draw_big_x` `draw_big_o` `fb_update` | 在記憶體裡畫好整個畫面，再透過 `SetPACA()`、`WriteData()` 一次送到 LCD |
+| 七段顯示器與倒數 | `Timer0_Tick` `Init_Timer0` `update_score` `start_turn_timer` | 中斷裡每次只亮一顆七段，並每秒遞減倒數秒數 |
 | 回選單按鈕 | `EINT1Callback` `Init_MenuButton` | 外部中斷只設旗標，主程式在等按鍵時檢查並回選單 |
-| 音效 | `buzzer_init` `play_tone` `win_celebration` | 用 PWM4 設定頻率，產生不同音高 |
+| 音效 | `buzzer_init` `play_tone` `win_celebration` | GPIO 輸出指定頻率的方波，產生不同音高 |
 | 鍵盤 | `OpenKeyPad` `ScanKey` `read_key_once` `get_key` `get_key_timed` | 3×3 矩陣掃描、去彈跳、等按鍵放開、倒數中等待輸入 |
 | 密技 | `check_cheat_sequence` `execute_cheat_win` | 用狀態機辨識按鍵順序 |
 | 遊戲邏輯與 AI | `get_winning_line` `find_winning_move` `robot_move_easy` `robot_move_normal` `minimax` `robot_move_hard` | 判斷勝負；三種難度的電腦 AI |
@@ -92,12 +92,12 @@ flowchart TD
 ## 如何編譯與燒錄
 
 1. 安裝 Keil uVision4，以及新唐的 `NUC100SeriesBSP_CMSIS_v1.05.003`。
-2. 打開 BSP 裡的 `NUC1xx-LB_002\Smpl_Start_Kit\Smpl_Start_Kit.uvproj`。
-3. 在專案的 `Source files` 移除 `Smpl_Start_Kit.c`，加入本 repo 的 `src/TicTacToe_main.c`。
-4. 確認專案裡有這些檔案（BSP 內附，本 repo 沒有收錄）：
-   `LCD_Driver.c`、`Ascii_Table.C`、`Seven_Segment.c`、`DrvGPIO.c`、`DrvSYS.c`、`DrvSPI.c`，
-   以及 `DrvPWM.c`、`DrvTIMER.c`（這兩個要另外從 BSP 的 Driver 資料夾加入）。
-5. 按 **F7** 編譯，用 Nu-Link 接上板子後選 **Flash → Download** 燒錄，再按板子上的 Reset。
+2. 在 BSP 的 `NuvotonPlatform_Keil\Sample\NUC1xx-LB_002\` 底下新增資料夾 `Smpl_TicTacToe`。
+3. 把本 repo 的 `keil/Smpl_TicTacToe.uvproj` 和 `src/TicTacToe_main.c` 複製到這個資料夾（兩個檔案放在同一層）。
+4. 用 Keil 開啟 `Smpl_TicTacToe.uvproj`，按 **F7** 編譯。專案檔已經加好 BSP 內附的
+   `LCD_Driver.c`、`Ascii_Table.C`、`Seven_Segment.c`、`DrvGPIO.c`、`DrvSYS.c`、`DrvSPI.c`、`DrvTIMER.c`，
+   並設定 `--c99`（字型表用到 C99 的指定初始化）。
+5. 用 Nu-Link 接上板子，選 **Flash → Download** 燒錄，再按板子上的 Reset。
 
 > 新唐 BSP 的驅動程式和範例屬於 Nuvoton Technology Corp.，所以這個 repo 只收錄我自己寫的程式。
 
@@ -108,15 +108,18 @@ NUC140-TicTacToe/
 ├── README.md
 ├── CHANGELOG.md           ← 版本更新紀錄
 ├── .gitignore             ← 排除 Keil 編譯產生的 obj / lst 等檔案
+├── keil/
+│   └── Smpl_TicTacToe.uvproj   ← Keil uVision4 專案檔
 └── src/
     └── TicTacToe_main.c   ← 遊戲主程式（本專題全部的程式碼）
 ```
 
 ## 學到的東西
 
-- 不用作業系統，直接操作 GPIO、SPI、PWM、Timer 這些 MCU 周邊
+- 不用作業系統，直接操作 GPIO、SPI、Timer、外部中斷這些 MCU 周邊
 - 用中斷處理需要定時更新的工作（七段顯示器掃描），讓主程式專心跑遊戲
 - 在記憶體有限的環境自己實作 Framebuffer 和基本繪圖演算法
 - 用狀態機處理按鍵輸入（去彈跳、密技順序辨識）
 - 設計不同難度的遊戲 AI，並用 minimax + alpha-beta 剪枝做出不會輸的電腦
 - 用外部中斷（EINT1）處理按鈕，中斷裡只設旗標、主程式負責處理，避免在中斷裡做太多事
+- 讀 BSP 原始碼對照 API，解決範例程式和實際 BSP 版本不相容的問題（v2.3）
