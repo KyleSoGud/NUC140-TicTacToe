@@ -9,6 +9,10 @@
  *   Buzzer (GPB11 / PWM4)     : 硬體 PWM 驅動無雜音音效
  *   RGB LED (GPA12~14)        : 綠=玩家 / 藍=思考 / 紅=失敗 / 旋轉=獲勝
  *   LED C12~C15 (GPC12~15)    : 玩家連勝紀錄指示燈 (0~4 連勝)
+ *   SW_INT 按鈕 (GPB15 / EINT1): 隨時按下回到開機選單
+ *
+ * v2.2：AI 難度（EASY / NORMAL / HARD 不敗）、每步 10 秒倒數、
+ *       SW_INT 按鈕回選單、選單可歸零分數
  *
  * 密技輸入 (Cheat Mode)       :  只有 VS robot (單人模式() 模式有效
  *                               九宮格中間 3 次 + 上下左右 (5 -> 5 -> 5 -> 2 -> 8 -> 4 -> 6)
@@ -33,6 +37,20 @@
 #define MODE_PVE 1 /* VS robot (單人模式) */
 #define MODE_PVP 2 /* 雙人模式(同一台機器) */
 
+#define LEVEL_EASY   1  /* 能贏就贏，其他隨便下（不會擋你） */
+#define LEVEL_NORMAL 2  /* 能贏就贏 → 擋玩家 → 搶中間 → 角落 */
+#define LEVEL_HARD   3  /* minimax 完整搜尋，永遠不會輸 */
+
+#define TURN_TIME_SEC 10   /* 每步思考時間（秒） */
+#define TIMER_HZ      400  /* Timer0 中斷頻率，要和 Init_Timer0() 一致 */
+
+#define KEY_TIMEOUT 0xFE   /* get_key_timed()：時間到 */
+#define KEY_MENU    0xFF   /* get_key / get_key_timed：按了 SW_INT 回選單 */
+
+#define MOVE_OK      0
+#define MOVE_TIMEOUT 1
+#define MOVE_MENU    2
+
 /* ---------------- 全域狀態 ---------------- */
 static uint8_t gameMode = MODE_PVE;
 static uint8_t board[9];
@@ -44,6 +62,15 @@ static volatile uint8_t segDigit[4] = {0, 0, 0, 0}; /* [3]=左 ... [0]=右 */
 static volatile uint8_t segIdx = 0;
 static uint32_t seedCnt = 0;
 static uint8_t  cheatActive = 0; /* 密技啟動旗標 (僅 PvE 有效) */
+static uint8_t  aiLevel = LEVEL_NORMAL;
+
+/* 倒數計時：由 Timer0 中斷遞減 */
+static volatile uint16_t tickCount    = 0;
+static volatile uint8_t  timeLeft     = 0;
+static volatile uint8_t  timerRunning = 0;
+
+/* SW_INT 按鈕（EINT1）按下後設為 1，主程式看到就回選單 */
+static volatile uint8_t  menuRequest  = 0;
 
 static const uint8_t LINES[8][3] = {
     {0,1,2},{3,4,5},{6,7,8},  /* 橫 */
@@ -118,6 +145,14 @@ static void fb_set_pixel(int x, int y, uint8_t color)
     if (x < 0 || x >= 128 || y < 0 || y >= 64) return;
     if (color) fb[y >> 3][x] |=  (1 << (y & 7));
     else       fb[y >> 3][x] &= ~(1 << (y & 7));
+}
+
+static void fb_clear_rect(int x, int y, int w, int h)
+{
+    int i, j;
+    for (j = y; j < y + h; j++)
+        for (i = x; i < x + w; i++)
+            fb_set_pixel(i, j, 0);
 }
 
 static void fb_draw_line(int x0, int y0, int x1, int y1, uint8_t color)
@@ -198,6 +233,39 @@ void TMR0_IRQHandler(void)
     close_seven_segment();
     show_seven_segment(segIdx, segDigit[segIdx]);
     segIdx = (segIdx + 1) & 0x03;
+
+    /* 每步倒數：每 TIMER_HZ 次中斷 = 1 秒 */
+    if (timerRunning) {
+        if (++tickCount >= TIMER_HZ) {
+            tickCount = 0;
+            if (timeLeft > 0) timeLeft--;
+        }
+    }
+}
+
+/* SW_INT 按鈕（GPB15）外部中斷：只設旗標，真正的處理交給主程式 */
+void EINT1Callback(void)
+{
+    menuRequest = 1;
+}
+
+static void Init_MenuButton(void)
+{
+    DrvGPIO_Open(E_GPB, 15, E_IO_INPUT);
+    DrvGPIO_EnableEINT1(E_IO_FALLING, E_MODE_EDGE, EINT1Callback);
+}
+
+static void start_turn_timer(void)
+{
+    timerRunning = 0;
+    tickCount    = 0;
+    timeLeft     = TURN_TIME_SEC;
+    timerRunning = 1;
+}
+
+static void stop_turn_timer(void)
+{
+    timerRunning = 0;
 }
 
 static void Init_Timer0(void)
@@ -318,23 +386,30 @@ static void check_cheat_sequence(uint8_t k)
     }
 }
 
+/* 讀一次按鍵（含去彈跳），沒按回傳 0；按了會等放開才回傳 */
+static uint8_t read_key_once(void)
+{
+    uint8_t k = ScanKey();
+    if (k == 0) return 0;
+    DrvSYS_Delay(20000);
+    if (ScanKey() != k) return 0;
+    while (ScanKey() != 0) DrvSYS_Delay(1000);
+    DrvSYS_Delay(20000);
+    check_cheat_sequence(k);
+    return k;
+}
+
+/* 等任意鍵；按了 SW_INT 回傳 KEY_MENU */
 static uint8_t get_key(void)
 {
     uint8_t k;
     while (1) {
+        if (menuRequest) return KEY_MENU;
         seedCnt++;
-        k = ScanKey();
-        if (k != 0) {
-            DrvSYS_Delay(20000);
-            if (ScanKey() == k) break;
-        }
+        k = read_key_once();
+        if (k != 0) return k;
         DrvSYS_Delay(1000);
     }
-    while (ScanKey() != 0) DrvSYS_Delay(1000);
-    DrvSYS_Delay(20000);
-
-    check_cheat_sequence(k);
-    return k;
 }
 
 /* ============================================================
@@ -346,6 +421,33 @@ static void get_cell_center(int idx, int *cx, int *cy)
     int row = idx / 3;
     *cx = 10 + col * 21;
     *cy = 10 + row * 21;
+}
+
+/* 右側面板第 38 行：倒數秒數（只畫進 framebuffer） */
+static void draw_timer_text(uint8_t sec)
+{
+    char buf[8];
+    buf[0] = 'T'; buf[1] = 'I'; buf[2] = 'M'; buf[3] = 'E'; buf[4] = ':';
+    buf[5] = (char)('0' + sec / 10);
+    buf[6] = (char)('0' + sec % 10);
+    buf[7] = '\0';
+    fb_clear_rect(66, 36, 62, 10);
+    fb_draw_string(68, 38, buf);
+}
+
+/* 右下角狀態列：先清掉舊字再寫，避免文字重疊 */
+static void show_status(const char *status)
+{
+    fb_clear_rect(66, 48, 62, 10);
+    fb_draw_string(68, 50, status);
+    fb_update();
+}
+
+static const char *level_label(void)
+{
+    if (aiLevel == LEVEL_EASY) return "CPU:EASY";
+    if (aiLevel == LEVEL_HARD) return "CPU:HARD";
+    return "CPU:NORM";
 }
 
 static void draw_board_gui(const char *status, int flashIdx)
@@ -378,7 +480,7 @@ static void draw_board_gui(const char *status, int flashIdx)
 
     /* 右側面板 */
     if (gameMode == MODE_PVE) {
-        fb_draw_string(68, 4, "VS robot");
+        fb_draw_string(68, 4, level_label());
         fb_draw_string(68, 16, "U:X C:O");
         if (cheatActive) {
             fb_draw_string(68, 28, "*CHEAT*");
@@ -388,8 +490,30 @@ static void draw_board_gui(const char *status, int flashIdx)
         fb_draw_string(68, 16, "P1:X P2:O");
     }
 
+    if (timerRunning) draw_timer_text(timeLeft);
+
     fb_draw_string(68, 50, status);
     fb_update();
+}
+
+/* 等玩家按 1~9，同時顯示倒數；回傳按鍵、KEY_TIMEOUT 或 KEY_MENU */
+static uint8_t get_key_timed(void)
+{
+    uint8_t k, shown = 0xFF;
+    while (1) {
+        if (menuRequest) return KEY_MENU;
+        if (timeLeft != shown) {               /* 秒數變了才重畫，減少 SPI 傳輸 */
+            shown = timeLeft;
+            draw_timer_text(shown);
+            fb_update();
+            if (shown > 0 && shown <= 3) play_tone(1800, 40);  /* 最後 3 秒提示音 */
+        }
+        if (shown == 0) return KEY_TIMEOUT;
+        seedCnt++;
+        k = read_key_once();
+        if (k != 0) return k;
+        DrvSYS_Delay(1000);
+    }
 }
 
 static void draw_win_line(int lineIdx)
@@ -451,7 +575,7 @@ static int random_empty(const uint8_t *list, int n)
     return cand[rand() % c];
 }
 
-static int robot_move(void)
+static int robot_move_normal(void)
 {
     static const uint8_t corners[4] = {0, 2, 6, 8};
     static const uint8_t all[9]     = {0,1,2,3,4,5,6,7,8};
@@ -462,6 +586,73 @@ static int robot_move(void)
     if (board[4] == EMPTY && (rand() % 4) != 0) return 4;
     if ((m = random_empty(corners, 4)) >= 0) return m;
     return random_empty(all, 9);
+}
+
+/* EASY：能贏就贏，其他隨便下，不會擋玩家 */
+static int robot_move_easy(void)
+{
+    static const uint8_t all[9] = {0,1,2,3,4,5,6,7,8};
+    int m;
+    if ((m = find_winning_move(robot)) >= 0) return m;
+    return random_empty(all, 9);
+}
+
+/* 搜尋順序：中間 → 角落 → 邊，讓 alpha-beta 剪枝更早生效 */
+static const uint8_t SEARCH_ORDER[9] = {4, 0, 2, 6, 8, 1, 3, 5, 7};
+
+/* minimax + alpha-beta：從 robot 角度評分，越快贏分數越高、越慢輸分數越高 */
+static int minimax(uint8_t turn, int depth, int alpha, int beta)
+{
+    int n, i, score, best;
+
+    if (get_winning_line(robot) >= 0) return 10 - depth;
+    if (get_winning_line(USER)  >= 0) return depth - 10;
+    if (board_full()) return 0;
+
+    best = (turn == robot) ? -100 : 100;
+    for (n = 0; n < 9; n++) {
+        i = SEARCH_ORDER[n];
+        if (board[i] != EMPTY) continue;
+        board[i] = turn;
+        score = minimax(turn == robot ? USER : robot, depth + 1, alpha, beta);
+        board[i] = EMPTY;
+        if (turn == robot) {
+            if (score > best) best = score;
+            if (best > alpha) alpha = best;
+        } else {
+            if (score < best) best = score;
+            if (best < beta)  beta  = best;
+        }
+        if (alpha >= beta) break;   /* 剪枝 */
+    }
+    return best;
+}
+
+/* HARD：每一格都完整搜尋，分數一樣的格子隨機挑一個 */
+static int robot_move_hard(void)
+{
+    int n, i, score, best = -100, move = -1, ties = 0;
+    for (n = 0; n < 9; n++) {
+        i = SEARCH_ORDER[n];
+        if (board[i] != EMPTY) continue;
+        board[i] = robot;
+        score = minimax(USER, 1, -100, 100);
+        board[i] = EMPTY;
+        if (score > best) {
+            best = score; move = i; ties = 1;
+        } else if (score == best) {
+            ties++;
+            if (rand() % ties == 0) move = i;
+        }
+    }
+    return move;
+}
+
+static int robot_move(void)
+{
+    if (aiLevel == LEVEL_EASY) return robot_move_easy();
+    if (aiLevel == LEVEL_HARD) return robot_move_hard();
+    return robot_move_normal();
 }
 
 /* 密技必勝引擎：挑選包含 chosenCell 且破壞最小的線，自動強行補成三連線 */
@@ -519,24 +710,113 @@ static void win_celebration(void)
 /* ============================================================
  * 開機選單
  * ============================================================ */
-static void show_menu(void)
+static void reset_scores(void)
+{
+    userScore = 0;
+    robotScore = 0;
+    winStreak = 0;
+    update_score();
+    update_streak_leds();
+}
+
+/* 人機模式的難度選單 */
+static void show_level_menu(void)
 {
     uint8_t k;
     fb_clear();
-    fb_draw_string(20, 8,  "TIC-TAC-TOE");
-    fb_draw_string(14, 24, "1: VS robot");
-    fb_draw_string(14, 38, "2: 2-PLAYER");
-    fb_draw_string(14, 52, "SELECT (1/2)");
+    fb_draw_string(26, 2,  "SELECT LEVEL");
+    fb_draw_string(14, 18, "1: EASY");
+    fb_draw_string(14, 30, "2: NORMAL");
+    fb_draw_string(14, 42, "3: HARD");
     fb_update();
 
     while (1) {
         k = get_key();
-        if (k == 1) { gameMode = MODE_PVE; break; }
+        if (k == KEY_MENU) { menuRequest = 0; continue; }  /* 已經在選單裡，忽略 */
+        if (k >= 1 && k <= 3) { aiLevel = k; break; }
+        play_tone(200, 100);
+    }
+    play_tone(1200, 80);
+}
+
+static void draw_main_menu(void)
+{
+    fb_clear();
+    fb_draw_string(32, 2,  "TIC-TAC-TOE");
+    fb_draw_string(14, 16, "1: VS CPU");
+    fb_draw_string(14, 28, "2: 2-PLAYER");
+    fb_draw_string(14, 40, "3: RESET SCORE");
+    fb_draw_string(14, 54, "SELECT (1-3)");
+    fb_update();
+}
+
+static void show_menu(void)
+{
+    uint8_t k;
+
+    stop_turn_timer();
+    rgb_set(RGB_OFF);
+    DrvSYS_Delay(200000);   /* 等按鈕彈跳結束再清旗標 */
+    menuRequest = 0;
+    draw_main_menu();
+
+    while (1) {
+        k = get_key();
+        if (k == KEY_MENU) { menuRequest = 0; continue; }  /* 已經在選單裡，忽略 */
+        if (k == 1) { gameMode = MODE_PVE; show_level_menu(); break; }
         if (k == 2) { gameMode = MODE_PVP; break; }
+        if (k == 3) {
+            reset_scores();
+            play_tone(1047, 80); play_tone(784, 120);
+            continue;
+        }
         play_tone(200, 100);
     }
     cheatActive = 0; /* 切換模式重設密技 */
+    menuRequest = 0;
     play_tone(1200, 80);
+}
+
+/* 玩家（P1 或 P2）下一步，有倒數計時。回傳 MOVE_OK / MOVE_TIMEOUT / MOVE_MENU */
+static uint8_t human_turn(uint8_t who)
+{
+    uint8_t k;
+
+    start_turn_timer();
+    draw_timer_text(timeLeft);
+    fb_update();
+
+    while (1) {
+        k = get_key_timed();
+        if (k == KEY_MENU || k == KEY_TIMEOUT) break;
+        if (k >= 1 && k <= 9) {
+            /* VS robot 模式且密技已啟動：直接亂按任一格都會自動獲勝！ */
+            if (who == USER && gameMode == MODE_PVE && cheatActive) {
+                execute_cheat_win(k - 1);
+                cheatActive = 0; /* 密技生效後自動關閉 */
+                break;
+            }
+            /* 正常下棋：格子不能被佔用 */
+            if (board[k - 1] == EMPTY) {
+                board[k - 1] = who;
+                break;
+            }
+        }
+        play_tone(220, 100); /* 佔用警告音 */
+    }
+    stop_turn_timer();
+
+    if (k == KEY_MENU) return MOVE_MENU;
+    if (k == KEY_TIMEOUT) {
+        /* 時間到：這一步跳過，換對方 */
+        draw_board_gui("TIME UP!", -1);
+        play_tone(330, 150);
+        play_tone(220, 300);
+        DrvSYS_Delay(500000);
+        return MOVE_TIMEOUT;
+    }
+    play_tone(who == USER ? 1500 : 1000, 30); /* 落子音效 */
+    return MOVE_OK;
 }
 
 /* ============================================================
@@ -545,7 +825,6 @@ static void show_menu(void)
 static void play_round(int userFirst)
 {
     uint8_t turn = userFirst ? USER : robot;
-    uint8_t k;
     int m, winLine;
 
     memset(board, EMPTY, sizeof(board));
@@ -554,26 +833,7 @@ static void play_round(int userFirst)
         if (turn == USER) {
             rgb_set(RGB_GREEN);
             draw_board_gui(gameMode == MODE_PVE ? "YOUR TURN" : "P1 TURN", -1);
-
-            while (1) {
-                k = get_key();
-                if (k >= 1 && k <= 9) {
-                    /* 如果是 VS robot 模式且密技已啟動：直接亂按任一格都會自動獲勝！ */
-                    if (gameMode == MODE_PVE && cheatActive) {
-                        execute_cheat_win(k - 1);
-                        cheatActive = 0; /* 密技生效後自動關閉 */
-                        break;
-                    }
-                    /* 正常下棋：格子不能被佔用 */
-                    if (board[k - 1] == EMPTY) {
-                        board[k - 1] = USER;
-                        break;
-                    }
-                }
-                play_tone(220, 100); /* 佔用警告音 */
-            }
-
-            play_tone(1500, 30); /* 落子音效 */
+            if (human_turn(USER) == MOVE_MENU) return;
 
         } else {
             /* robot 或 Player 2 回合 */
@@ -589,25 +849,19 @@ static void play_round(int userFirst)
                     play_tone(900, 40); /* 電腦落子音效 */
 
                     /* 剛下的格子閃爍兩次提示 */
-                    draw_board_gui("ROBOT MOVED", m);
+                    draw_board_gui("CPU MOVED", m);
                     DrvSYS_Delay(120000);
-                    draw_board_gui("ROBOT MOVED", -1);
+                    draw_board_gui("CPU MOVED", -1);
                     DrvSYS_Delay(120000);
-                    draw_board_gui("ROBOT MOVED", m);
+                    draw_board_gui("CPU MOVED", m);
                     DrvSYS_Delay(120000);
-                    draw_board_gui("ROBOT MOVED", -1);
+                    draw_board_gui("CPU MOVED", -1);
                 }
             } else {
                 /* PvP 模式 P2 回合 (密技對 P2 完全無效) */
                 rgb_set(RGB_BLUE);
                 draw_board_gui("P2 TURN", -1);
-                while (1) {
-                    k = get_key();
-                    if (k >= 1 && k <= 9 && board[k - 1] == EMPTY) break;
-                    play_tone(220, 100);
-                }
-                board[k - 1] = robot; /* P2 也用 robot 代表 O */
-                play_tone(1000, 30);
+                if (human_turn(robot) == MOVE_MENU) return; /* P2 也用 robot 代表 O */
             }
         }
 
@@ -630,8 +884,7 @@ static void play_round(int userFirst)
             }
 
             win_celebration();
-            fb_draw_string(68, 50, "PRESS KEY");
-            fb_update();
+            show_status("PRESS KEY");
             break;
         }
 
@@ -650,8 +903,7 @@ static void play_round(int userFirst)
             play_tone(330, 250);
             play_tone(262, 500);
 
-            fb_draw_string(68, 50, "PRESS KEY");
-            fb_update();
+            show_status("PRESS KEY");
             break;
         }
 
@@ -659,15 +911,14 @@ static void play_round(int userFirst)
             draw_board_gui("DRAW", -1);
             rgb_set(RGB_OFF);
             DrvSYS_Delay(800000);
-            fb_draw_string(68, 50, "PRESS KEY");
-            fb_update();
+            show_status("PRESS KEY");
             break;
         }
 
         turn = (turn == USER) ? robot : USER;
     }
 
-    get_key(); /* 按任意鍵開下一局 */
+    get_key(); /* 按任意鍵開下一局（按 SW_INT 則回選單） */
 }
 
 /* ============================================================
@@ -700,18 +951,19 @@ int main(void)
         DrvGPIO_SetBit(E_GPC, i);
     }
 
-    /* 3. 啟動 Timer0 中斷掃描七段顯示器 */
+    /* 3. 啟動 Timer0 中斷（七段掃描 + 倒數計時）與 SW_INT 按鈕中斷 */
     Init_Timer0();
+    Init_MenuButton();
     update_score();
     update_streak_leds();
 
-    /* 4. 顯示開機選單 */
-    show_menu();
-    srand(seedCnt);
-
-    /* 5. 遊戲主迴圈 */
+    /* 4. 主迴圈：選單 → 連續對局，按 SW_INT 回選單 */
     while (1) {
-        play_round(userFirst);
-        userFirst = !userFirst;
+        show_menu();
+        srand(seedCnt);
+        while (!menuRequest) {
+            play_round(userFirst);
+            userFirst = !userFirst;
+        }
     }
 }
