@@ -5,7 +5,7 @@
 
 > 作者：鍾皓丞（義守大學 資訊工程學系）
 > 開發環境：Keil uVision4 · NUC100SeriesBSP_CMSIS v1.05.003 · NUC1xx-LB_002
-> 版本：v2.0（版本紀錄見 [CHANGELOG.md](CHANGELOG.md)）
+> 版本：v2.1（版本紀錄見 [CHANGELOG.md](CHANGELOG.md)）
 
 ---
 
