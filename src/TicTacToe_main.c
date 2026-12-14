@@ -15,6 +15,8 @@
  *       SW_INT 按鈕回選單、選單可歸零分數
  * v2.3：配合 NUC100SeriesBSP_CMSIS_v1.05.003 修正，可在 Keil 直接編譯
  *       （需要 --c99，專案檔已設定）
+ * v3.0：消失規則——每人最多 3 子，下第 4 子時自己最早下的那顆消失；
+ *       輪到某方且他已有 3 子時，即將消失的棋子會閃爍提示
  *
  * 密技輸入 (Cheat Mode)       :  只有 VS robot (單人模式() 模式有效
  *                               九宮格中間 3 次 + 上下左右 (5 -> 5 -> 5 -> 2 -> 8 -> 4 -> 6)
@@ -43,8 +45,12 @@ extern void WriteData(unsigned char data);
 #define MODE_PVP 2 /* 雙人模式(同一台機器) */
 
 #define LEVEL_EASY   1  /* 能贏就贏，其他隨便下（不會擋你） */
-#define LEVEL_NORMAL 2  /* 能贏就贏 → 擋玩家 → 搶中間 → 角落 */
-#define LEVEL_HARD   3  /* minimax 完整搜尋，永遠不會輸 */
+#define LEVEL_NORMAL 2  /* 能贏就贏 → 不讓玩家下一步連線 → 搶中間 → 角落 */
+#define LEVEL_HARD   3  /* minimax + alpha-beta，往後看 HARD_DEPTH 步 */
+
+#define MAX_PIECES   3  /* 消失規則：每人最多 3 子 */
+#define HARD_DEPTH   10 /* HARD 的搜尋深度（步數），太深電腦會想太久 */
+#define BLINK_TICKS  120 /* 閃爍半週期：120 次 Timer0 中斷 = 0.3 秒 */
 
 #define TURN_TIME_SEC 10   /* 每步思考時間（秒） */
 #define TIMER_HZ      400  /* Timer0 中斷頻率，要和 Init_Timer0() 一致 */
@@ -73,6 +79,11 @@ static uint8_t  aiLevel = LEVEL_NORMAL;
 static volatile uint16_t tickCount    = 0;
 static volatile uint8_t  timeLeft     = 0;
 static volatile uint8_t  timerRunning = 0;
+static volatile uint16_t blinkTick    = 0;   /* 閃爍計時，Timer0 每次中斷 +1 */
+
+/* 消失規則：每位玩家依下子順序記住自己的棋子，[0] 是最早下的 */
+static uint8_t pieceQ[3][MAX_PIECES];   /* 以 USER(1) / robot(2) 為索引 */
+static uint8_t pieceCnt[3];
 
 /* SW_INT 按鈕（EINT1）按下後設為 1，主程式看到就回選單 */
 static volatile uint8_t  menuRequest  = 0;
@@ -256,6 +267,7 @@ static void Timer0_Tick(uint32_t data)
     close_seven_segment();
     show_seven_segment(segIdx, segDigit[segIdx]);
     segIdx = (segIdx + 1) & 0x03;
+    blinkTick++;
 
     /* 每步倒數：每 TIMER_HZ 次中斷 = 1 秒 */
     if (timerRunning) {
@@ -451,6 +463,17 @@ static void get_cell_center(int idx, int *cx, int *cy)
     *cy = 10 + row * 21;
 }
 
+/* 只重畫一格（show=0 時把棋子藏起來），閃爍用 */
+static void draw_cell(int idx, int show)
+{
+    int cx, cy;
+    get_cell_center(idx, &cx, &cy);
+    fb_clear_rect(cx - 9, cy - 9, 19, 19);
+    if (!show) return;
+    if (board[idx] == USER)       draw_big_x(cx, cy);
+    else if (board[idx] == robot) draw_big_o(cx, cy);
+}
+
 /* 右側面板第 38 行：倒數秒數（只畫進 framebuffer） */
 static void draw_timer_text(uint8_t sec)
 {
@@ -524,24 +547,38 @@ static void draw_board_gui(const char *status, int flashIdx)
     fb_update();
 }
 
-/* 等玩家按 1~9，同時顯示倒數；回傳按鍵、KEY_TIMEOUT 或 KEY_MENU */
-static uint8_t get_key_timed(void)
+/* 等玩家按 1~9，同時顯示倒數；blinkCell >= 0 時那一格會閃爍。
+ * 回傳按鍵、KEY_TIMEOUT 或 KEY_MENU（回傳前會把閃爍的棋子畫回來） */
+static uint8_t get_key_timed(int blinkCell)
 {
-    uint8_t k, shown = 0xFF;
+    uint8_t k, shown = 0xFF, phase = 0xFF, p;
     while (1) {
-        if (menuRequest) return KEY_MENU;
+        if (menuRequest) { k = KEY_MENU; break; }
         if (timeLeft != shown) {               /* 秒數變了才重畫，減少 SPI 傳輸 */
             shown = timeLeft;
             draw_timer_text(shown);
             fb_update();
             if (shown > 0 && shown <= 3) play_tone(1800, 40);  /* 最後 3 秒提示音 */
         }
-        if (shown == 0) return KEY_TIMEOUT;
+        if (shown == 0) { k = KEY_TIMEOUT; break; }
+        if (blinkCell >= 0) {
+            p = (uint8_t)((blinkTick / BLINK_TICKS) & 1);
+            if (p != phase) {                  /* 亮暗切換時才重畫 */
+                phase = p;
+                draw_cell(blinkCell, p == 0);
+                fb_update();
+            }
+        }
         seedCnt++;
         k = read_key_once();
-        if (k != 0) return k;
+        if (k != 0) break;
         delay_us(1000);
     }
+    if (blinkCell >= 0 && phase == 1) {        /* 停在「暗」的時候要畫回來 */
+        draw_cell(blinkCell, 1);
+        fb_update();
+    }
+    return k;
 }
 
 static void draw_win_line(int lineIdx)
@@ -573,21 +610,59 @@ static int get_winning_line(uint8_t who)
     return -1;
 }
 
-static int board_full(void)
+/* ---------- 消失規則：下子／悔棋 ---------- */
+static void reset_pieces(void)
 {
-    int i;
-    for (i = 0; i < 9; i++) if (board[i] == EMPTY) return 0;
-    return 1;
+    memset(board, EMPTY, sizeof(board));
+    pieceCnt[USER] = 0;
+    pieceCnt[robot] = 0;
 }
 
+/* who 已經有 3 子時，回傳下一步會消失的那一格；否則 -1 */
+static int oldest_piece(uint8_t who)
+{
+    return (pieceCnt[who] == MAX_PIECES) ? pieceQ[who][0] : -1;
+}
+
+/* 在 cell 下一子；如果已經有 3 子，最早那顆消失。回傳消失的格子，沒有則 -1 */
+static int place_piece(uint8_t who, int cell)
+{
+    int removed = -1, j;
+    board[cell] = who;
+    if (pieceCnt[who] == MAX_PIECES) {
+        removed = pieceQ[who][0];
+        board[removed] = EMPTY;
+        for (j = 0; j < MAX_PIECES - 1; j++) pieceQ[who][j] = pieceQ[who][j + 1];
+        pieceQ[who][MAX_PIECES - 1] = (uint8_t)cell;
+    } else {
+        pieceQ[who][pieceCnt[who]++] = (uint8_t)cell;
+    }
+    return removed;
+}
+
+/* place_piece 的反操作，AI 搜尋時用來還原盤面 */
+static void undo_piece(uint8_t who, int cell, int removed)
+{
+    int j;
+    board[cell] = EMPTY;
+    if (removed >= 0) {
+        for (j = MAX_PIECES - 1; j > 0; j--) pieceQ[who][j] = pieceQ[who][j - 1];
+        pieceQ[who][0] = (uint8_t)removed;
+        board[removed] = who;
+    } else {
+        pieceCnt[who]--;
+    }
+}
+
+/* 找 who 下一步能連線的格子（已考慮自己最舊那顆會消失） */
 static int find_winning_move(uint8_t who)
 {
-    int i, win;
+    int i, win, rem;
     for (i = 0; i < 9; i++) {
         if (board[i] != EMPTY) continue;
-        board[i] = who;
+        rem = place_piece(who, i);
         win = (get_winning_line(who) >= 0);
-        board[i] = EMPTY;
+        undo_piece(who, i, rem);
         if (win) return i;
     }
     return -1;
@@ -603,17 +678,39 @@ static int random_empty(const uint8_t *list, int n)
     return cand[rand() % c];
 }
 
+/* 電腦下在 m 之後，玩家下一步能不能直接連線？
+ * （電腦下子時自己最舊那顆會消失，可能剛好讓出玩家要的格子，所以要實際模擬） */
+static int user_wins_after(int m)
+{
+    int rem, w;
+    rem = place_piece(robot, m);
+    w = (find_winning_move(USER) >= 0);
+    undo_piece(robot, m, rem);
+    return w;
+}
+
+/* NORMAL：能贏就贏 → 避開會讓玩家下一步連線的格子 → 搶中間 → 角落 → 其他 */
 static int robot_move_normal(void)
 {
-    static const uint8_t corners[4] = {0, 2, 6, 8};
-    static const uint8_t all[9]     = {0,1,2,3,4,5,6,7,8};
-    int m;
+    static const uint8_t prefer[9] = {0, 2, 6, 8, 1, 3, 5, 7, 4};   /* 角落優先 */
+    static const uint8_t all[9]    = {0,1,2,3,4,5,6,7,8};
+    uint8_t safe[9];
+    int m, i, n = 0, corners = 0;
 
-    if ((m = find_winning_move(robot))  >= 0) return m;
-    if ((m = find_winning_move(USER)) >= 0) return m;
-    if (board[4] == EMPTY && (rand() % 4) != 0) return 4;
-    if ((m = random_empty(corners, 4)) >= 0) return m;
-    return random_empty(all, 9);
+    if ((m = find_winning_move(robot)) >= 0) return m;
+
+    for (i = 0; i < 9; i++) {
+        m = prefer[i];
+        if (board[m] == EMPTY && !user_wins_after(m)) {
+            safe[n++] = (uint8_t)m;
+            if (i < 4) corners++;
+        }
+    }
+    if (n == 0) return random_empty(all, 9);                 /* 怎麼下都擋不住 */
+    for (i = 0; i < n; i++)
+        if (safe[i] == 4 && (rand() % 4) != 0) return 4;     /* 中間 */
+    if (corners > 0) return safe[rand() % corners];          /* 角落 */
+    return safe[rand() % n];
 }
 
 /* EASY：能贏就贏，其他隨便下，不會擋玩家 */
@@ -628,22 +725,25 @@ static int robot_move_easy(void)
 /* 搜尋順序：中間 → 角落 → 邊，讓 alpha-beta 剪枝更早生效 */
 static const uint8_t SEARCH_ORDER[9] = {4, 0, 2, 6, 8, 1, 3, 5, 7};
 
-/* minimax + alpha-beta：從 robot 角度評分，越快贏分數越高、越慢輸分數越高 */
+/* minimax + alpha-beta：從 robot 角度評分，越快贏分數越高、越慢輸分數越高。
+ * 消失規則下棋盤永遠不會下滿、遊戲可能一直下去，所以只往後看 HARD_DEPTH 步，
+ * 看不到勝負就當 0 分 */
 static int minimax(uint8_t turn, int depth, int alpha, int beta)
 {
-    int n, i, score, best;
+    int n, i, score, best, rem;
 
-    if (get_winning_line(robot) >= 0) return 10 - depth;
-    if (get_winning_line(USER)  >= 0) return depth - 10;
-    if (board_full()) return 0;
+    if (depth >= HARD_DEPTH) return 0;
 
-    best = (turn == robot) ? -100 : 100;
+    best = (turn == robot) ? -1000 : 1000;
     for (n = 0; n < 9; n++) {
         i = SEARCH_ORDER[n];
         if (board[i] != EMPTY) continue;
-        board[i] = turn;
-        score = minimax(turn == robot ? USER : robot, depth + 1, alpha, beta);
-        board[i] = EMPTY;
+        rem = place_piece(turn, i);
+        if (get_winning_line(turn) >= 0)      /* 這一步直接連線 */
+            score = (turn == robot) ? 100 - depth : depth - 100;
+        else
+            score = minimax(turn == robot ? USER : robot, depth + 1, alpha, beta);
+        undo_piece(turn, i, rem);
         if (turn == robot) {
             if (score > best) best = score;
             if (best > alpha) alpha = best;
@@ -656,16 +756,17 @@ static int minimax(uint8_t turn, int depth, int alpha, int beta)
     return best;
 }
 
-/* HARD：每一格都完整搜尋，分數一樣的格子隨機挑一個 */
+/* HARD：每一格都往後搜尋，分數一樣的格子隨機挑一個 */
 static int robot_move_hard(void)
 {
-    int n, i, score, best = -100, move = -1, ties = 0;
+    int n, i, score, best = -1000, move = -1, ties = 0, rem;
     for (n = 0; n < 9; n++) {
         i = SEARCH_ORDER[n];
         if (board[i] != EMPTY) continue;
-        board[i] = robot;
-        score = minimax(USER, 1, -100, 100);
-        board[i] = EMPTY;
+        rem = place_piece(robot, i);
+        if (get_winning_line(robot) >= 0) score = 100;
+        else score = minimax(USER, 1, -1000, 1000);
+        undo_piece(robot, i, rem);
         if (score > best) {
             best = score; move = i; ties = 1;
         } else if (score == best) {
@@ -809,13 +910,14 @@ static void show_menu(void)
 static uint8_t human_turn(uint8_t who)
 {
     uint8_t k;
+    int blinkCell = oldest_piece(who);   /* 已有 3 子：最舊那顆閃爍提示 */
 
     start_turn_timer();
     draw_timer_text(timeLeft);
     fb_update();
 
     while (1) {
-        k = get_key_timed();
+        k = get_key_timed(blinkCell);
         if (k == KEY_MENU || k == KEY_TIMEOUT) break;
         if (k >= 1 && k <= 9) {
             /* VS robot 模式且密技已啟動：直接亂按任一格都會自動獲勝！ */
@@ -826,7 +928,7 @@ static uint8_t human_turn(uint8_t who)
             }
             /* 正常下棋：格子不能被佔用 */
             if (board[k - 1] == EMPTY) {
-                board[k - 1] = who;
+                place_piece(who, k - 1);   /* 已有 3 子時，最舊那顆會消失 */
                 break;
             }
         }
@@ -855,7 +957,9 @@ static void play_round(int userFirst)
     uint8_t turn = userFirst ? USER : robot;
     int m, winLine;
 
-    memset(board, EMPTY, sizeof(board));
+    int old, i;
+
+    reset_pieces();
 
     while (1) {
         if (turn == USER) {
@@ -867,12 +971,23 @@ static void play_round(int userFirst)
             /* robot 或 Player 2 回合 */
             if (gameMode == MODE_PVE) {
                 rgb_set(RGB_BLUE);
-                draw_board_gui("THINKING", -1);
-                delay_us(400000);
+                old = oldest_piece(robot);
+                if (old >= 0) {
+                    /* 電腦已有 3 子：先閃爍提示哪一顆要消失 */
+                    for (i = 0; i < 2; i++) {
+                        draw_board_gui("THINKING", old);
+                        delay_us(150000);
+                        draw_board_gui("THINKING", -1);
+                        delay_us(150000);
+                    }
+                } else {
+                    draw_board_gui("THINKING", -1);
+                    delay_us(400000);
+                }
 
                 m = robot_move();
                 if (m >= 0 && m < 9) {
-                    board[m] = robot;
+                    place_piece(robot, m);
 
                     play_tone(900, 40); /* 電腦落子音效 */
 
@@ -935,14 +1050,7 @@ static void play_round(int userFirst)
             break;
         }
 
-        if (board_full()) {
-            draw_board_gui("DRAW", -1);
-            rgb_set(RGB_OFF);
-            delay_us(800000);
-            show_status("PRESS KEY");
-            break;
-        }
-
+        /* 消失規則下棋盤最多 6 子，不會下滿，所以沒有平手 */
         turn = (turn == USER) ? robot : USER;
     }
 
