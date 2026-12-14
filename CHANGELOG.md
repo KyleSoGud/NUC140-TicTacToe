@@ -1,5 +1,19 @@
 # 版本紀錄
 
+## v2.3
+
+修正 v2.0～v2.2 在 `NUC100SeriesBSP_CMSIS_v1.05.003` 上無法編譯的問題，並附上可直接使用的 Keil 專案檔。已在 Keil uVision4 編譯通過（0 Error、0 Warning）。
+
+### 修正
+- **LCD 輸出**：BSP 的 `LCD_Driver.c` 沒有 `draw_LCD()`，改用 `SetPACA()`、`WriteData()` 自己把 framebuffer 送到 LCD。這塊 LCD 的欄位左右相反（畫面 x 對應控制器欄位 129 − x），每個位元組 bit0 是最上面的點。
+- **Timer0 中斷**：`DrvTIMER.c` 已經定義 `TMR0_IRQHandler`，程式再定義一次會重複。改用 `DrvTIMER_SetTimerEvent()` 註冊回呼函式。
+- **蜂鳴器**：v2.0 用到的 PWM 函式（`DrvPWM_SetTimerFreq` 等）在這版 BSP 不存在，改回用 GPIO 輸出方波產生音高，結束時一定拉回 High，不會一直響。
+- **延遲時間**：`DrvSYS_Delay()` 一次最多 335 ms，原本 0.4～1 秒的延遲會不準，新增 `delay_us()` 分段等待。
+- **七段顯示器**：補上 GPE0~7、GPC4~7 的輸出腳位初始化。
+
+### 新增
+- `keil/Smpl_TicTacToe.uvproj`：完整的 Keil 專案檔（含 `--c99` 設定與所有需要的 BSP 檔案）。
+
 ## v2.2
 
 ### 新功能
