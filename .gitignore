@@ -1,0 +1,29 @@
+# Keil uVision build output
+obj/
+lst/
+*.axf
+*.hex
+*.bin
+*.htm
+*.lnp
+*.map
+*.dep
+*.crf
+*.d
+*.o
+*.lst
+*.plg
+*.tra
+*.bak
+*.__i
+*._ia
+
+# Keil per-user settings
+*.uvgui.*
+*.uvguix.*
+*.uvopt
+*.uvoptx
+
+# OS
+Thumbs.db
+.DS_Store
