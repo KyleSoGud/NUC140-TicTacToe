@@ -1,11 +1,11 @@
 # NUC140 圈圈叉叉（Tic-Tac-Toe）
 
 在 **Nuvoton NUC140 學習板**（ARM Cortex-M0）上完成的圈圈叉叉遊戲，是嵌入式系統課程的期末專題。
-支援 **人機對戰** 和 **雙人對戰**，用 3×3 鍵盤下棋，LCD 會畫出完整的井字棋盤；七段顯示器、RGB LED、連勝燈和蜂鳴器會一起呈現遊戲狀態。
+支援 **人機對戰**（三種難度）和 **雙人對戰**，用 3×3 鍵盤下棋，LCD 會畫出完整的井字棋盤；七段顯示器、RGB LED、連勝燈和蜂鳴器會一起呈現遊戲狀態。
 
 > 作者：鍾皓丞（義守大學 資訊工程學系）
 > 開發環境：Keil uVision4 · NUC100SeriesBSP_CMSIS v1.05.003 · NUC1xx-LB_002
-> 版本：v2.1（版本紀錄見 [CHANGELOG.md](CHANGELOG.md)）
+> 版本：v2.2（版本紀錄見 [CHANGELOG.md](CHANGELOG.md)）
 
 ---
 
@@ -13,11 +13,13 @@
 
 | 功能 | 說明 |
 |---|---|
-| 兩種遊戲模式 | 開機選單選 `1: VS robot`（人機對戰）或 `2: 2-PLAYER`（同一台板子雙人輪流） |
+| 開機選單 | `1: VS CPU`（人機對戰，接著選難度）、`2: 2-PLAYER`（同一台板子雙人輪流）、`3: RESET SCORE`（分數歸零） |
 | 圖形化棋盤 | 自己寫 128×64 Framebuffer，畫出井字框、大 X、大 O（Bresenham 畫線、中點畫圓演算法），連線時畫出勝利線 |
-| 電腦 AI | 依序判斷：能贏就贏 → 擋住玩家 → 搶中間 → 下角落 → 隨機 |
+| 三種 AI 難度 | EASY：能贏就贏、不會擋你；NORMAL：能贏就贏 → 擋玩家 → 搶中間 → 下角落；HARD：minimax + alpha-beta 剪枝，永遠不會輸 |
+| 每步倒數 | 每步 10 秒，LCD 顯示 `TIME:xx`，最後 3 秒有提示音，時間到自動跳過這一步 |
+| 隨時回選單 | 按板子上的 SW_INT 按鈕（外部中斷 EINT1），任何時候都能回到開機選單 |
 | 計分 | 4 位七段顯示器：左兩位是電腦／P2，右兩位是玩家／P1（00~99） |
-| 中斷驅動顯示 | Timer0 每 2.5 ms 中斷一次，自動掃描七段顯示器，主程式不用自己做多工 |
+| 中斷驅動 | Timer0 每 2.5 ms 中斷一次，負責掃描七段顯示器和倒數計時，主程式不用自己做多工 |
 | 硬體 PWM 音效 | 用 PWM4 推動蜂鳴器，落子、錯誤、輸、贏都有不同音效，獲勝時播放勝利音樂 |
 | RGB 狀態燈 | 綠＝輪到玩家、藍＝電腦思考中、紅＝輸了、三色輪流閃＝獲勝 |
 | 連勝紀錄 | GPC12~15 四顆 LED 顯示玩家連勝數（0~4），連勝 4 場有額外音效 |
@@ -33,6 +35,7 @@
 | 蜂鳴器 | GPB11（PWM4） | 音效與音樂 |
 | RGB LED | GPA12~GPA14 | 回合／結果狀態 |
 | LED ×4 | GPC12~GPC15 | 玩家連勝數 |
+| SW_INT 按鈕 | GPB15（EINT1） | 回到開機選單 |
 
 按鍵和棋盤的對應：
 
@@ -48,12 +51,15 @@
 
 ```mermaid
 flowchart TD
-    A[開機：初始化 LCD / Keypad / PWM / LED / Timer0] --> B[選單：1 人機 / 2 雙人]
-    B --> C[開新局，先手輪替]
+    A[開機：初始化 LCD / Keypad / PWM / LED / Timer0 / EINT1] --> B[選單：1 人機 / 2 雙人 / 3 分數歸零]
+    B -- 1 人機 --> B2[選難度：EASY / NORMAL / HARD]
+    B2 --> C[開新局，先手輪替]
+    B -- 2 雙人 --> C
+    B -- 3 歸零 --> B
     C --> D{輪到誰？}
-    D -- 玩家 / P1 --> E[等按鍵 1~9，檢查格子是否已被佔]
+    D -- 玩家 / P1 --> E[10 秒倒數內按 1~9，逾時跳過]
     D -- 電腦 --> F[AI 選位置，閃爍提示落點]
-    D -- P2 --> G[等 P2 按鍵]
+    D -- P2 --> G[P2 同樣 10 秒倒數]
     E --> H{有人連線？}
     F --> H
     G --> H
@@ -65,6 +71,7 @@ flowchart TD
     J --> L
     K --> L
     L --> C
+    S[任何時候按 SW_INT] -.-> B
 ```
 
 ## 程式架構
@@ -74,12 +81,13 @@ flowchart TD
 | 區塊 | 主要函式 | 說明 |
 |---|---|---|
 | Framebuffer 繪圖 | `fb_set_pixel` `fb_draw_line` `fb_draw_char` `draw_big_x` `draw_big_o` | 在記憶體裡畫好整個畫面，再用 `draw_LCD()` 一次送到 LCD |
-| 七段顯示器 | `TMR0_IRQHandler` `Init_Timer0` `update_score` | 中斷裡每次只亮一顆，輪流掃描 |
+| 七段顯示器與倒數 | `TMR0_IRQHandler` `Init_Timer0` `update_score` `start_turn_timer` | 中斷裡每次只亮一顆七段，並每秒遞減倒數秒數 |
+| 回選單按鈕 | `EINT1Callback` `Init_MenuButton` | 外部中斷只設旗標，主程式在等按鍵時檢查並回選單 |
 | 音效 | `buzzer_init` `play_tone` `win_celebration` | 用 PWM4 設定頻率，產生不同音高 |
-| 鍵盤 | `OpenKeyPad` `ScanKey` `get_key` | 3×3 矩陣掃描、去彈跳、等按鍵放開 |
+| 鍵盤 | `OpenKeyPad` `ScanKey` `read_key_once` `get_key` `get_key_timed` | 3×3 矩陣掃描、去彈跳、等按鍵放開、倒數中等待輸入 |
 | 密技 | `check_cheat_sequence` `execute_cheat_win` | 用狀態機辨識按鍵順序 |
-| 遊戲邏輯 | `get_winning_line` `find_winning_move` `robot_move` | 判斷勝負與電腦 AI |
-| 流程控制 | `show_menu` `play_round` `main` | 選單、單局流程、主迴圈 |
+| 遊戲邏輯與 AI | `get_winning_line` `find_winning_move` `robot_move_easy` `robot_move_normal` `minimax` `robot_move_hard` | 判斷勝負；三種難度的電腦 AI |
+| 流程控制 | `show_menu` `show_level_menu` `human_turn` `play_round` `main` | 選單、玩家回合、單局流程、主迴圈 |
 
 ## 如何編譯與燒錄
 
@@ -110,4 +118,5 @@ NUC140-TicTacToe/
 - 用中斷處理需要定時更新的工作（七段顯示器掃描），讓主程式專心跑遊戲
 - 在記憶體有限的環境自己實作 Framebuffer 和基本繪圖演算法
 - 用狀態機處理按鍵輸入（去彈跳、密技順序辨識）
-- 設計簡單但有策略的遊戲 AI
+- 設計不同難度的遊戲 AI，並用 minimax + alpha-beta 剪枝做出不會輸的電腦
+- 用外部中斷（EINT1）處理按鈕，中斷裡只設旗標、主程式負責處理，避免在中斷裡做太多事
