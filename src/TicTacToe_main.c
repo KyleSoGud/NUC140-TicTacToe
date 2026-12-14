@@ -6,13 +6,15 @@
  *   Keypad 3x3 (GPA0~5)       : 1~9 代表棋盤九格
  *   LCD 128x64 (SPI3)         : Framebuffer 全繪圖模式 (大井字棋盤 + 勝利劃線)
  *   7-Segment (GPE0~7, GPC4~7): Timer0 中斷自動掃描
- *   Buzzer (GPB11 / PWM4)     : 硬體 PWM 驅動無雜音音效
+ *   Buzzer (GPB11)            : GPIO 輸出方波產生音高（Low = 響）
  *   RGB LED (GPA12~14)        : 綠=玩家 / 藍=思考 / 紅=失敗 / 旋轉=獲勝
  *   LED C12~C15 (GPC12~15)    : 玩家連勝紀錄指示燈 (0~4 連勝)
  *   SW_INT 按鈕 (GPB15 / EINT1): 隨時按下回到開機選單
  *
  * v2.2：AI 難度（EASY / NORMAL / HARD 不敗）、每步 10 秒倒數、
  *       SW_INT 按鈕回選單、選單可歸零分數
+ * v2.3：配合 NUC100SeriesBSP_CMSIS_v1.05.003 修正，可在 Keil 直接編譯
+ *       （需要 --c99，專案檔已設定）
  *
  * 密技輸入 (Cheat Mode)       :  只有 VS robot (單人模式() 模式有效
  *                               九宮格中間 3 次 + 上下左右 (5 -> 5 -> 5 -> 2 -> 8 -> 4 -> 6)
@@ -25,10 +27,13 @@
 #include "NUC1xx.h"
 #include "Driver\DrvSYS.h"
 #include "Driver\DrvGPIO.h"
-#include "Driver\DrvPWM.h"
 #include "Driver\DrvTIMER.h"
 #include "LCD_Driver.h"
 #include "Seven_Segment.h"
+
+/* LCD_Driver.c 裡有、但 LCD_Driver.h 沒宣告的低階函式 */
+extern void SetPACA(unsigned char PA, unsigned char CA);
+extern void WriteData(unsigned char data);
 
 #define EMPTY 0
 #define USER  1    /* P1 / 玩家 (X) */
@@ -127,6 +132,16 @@ static const uint8_t FONT5x7[][5] = {
 };
 #define FONT_COUNT (sizeof(FONT5x7) / sizeof(FONT5x7[0]))
 
+/* DrvSYS_Delay() 一次最多 335000 us，較長的延遲分段等待 */
+static void delay_us(uint32_t us)
+{
+    while (us > 300000) {
+        DrvSYS_Delay(300000);
+        us -= 300000;
+    }
+    if (us > 0) DrvSYS_Delay(us);
+}
+
 /* ---------------- 點陣 LCD 緩衝區 (128x64) ---------------- */
 static uint8_t fb[8][128];
 
@@ -135,9 +150,16 @@ static void fb_clear(void)
     memset(fb, 0x00, sizeof(fb));
 }
 
+/* 把整個 framebuffer 送到 LCD。
+ * 這塊 LCD 的欄位是左右相反的：畫面 x 對應控制器欄位 129 - x（和 Show_Word() 一致），
+ * 所以每一頁從欄位 2 開始寫，資料由 x = 127 往 x = 0 送；每個位元組 bit0 是最上面的點。 */
 static void fb_update(void)
 {
-    draw_LCD((unsigned char *)fb);
+    int page, x;
+    for (page = 0; page < 8; page++) {
+        SetPACA((unsigned char)page, 2);
+        for (x = 127; x >= 0; x--) WriteData(fb[page][x]);
+    }
 }
 
 static void fb_set_pixel(int x, int y, uint8_t color)
@@ -226,10 +248,11 @@ static void draw_big_o(int cx, int cy)
 
 /* ============================================================
  * 七段顯示器：Timer0 中斷驅動（2.5ms 自動掃描）
+ * TMR0_IRQHandler 由 DrvTIMER.c 提供，這裡用 DrvTIMER_SetTimerEvent 註冊回呼
  * ============================================================ */
-void TMR0_IRQHandler(void)
+static void Timer0_Tick(uint32_t data)
 {
-    TIMER0->TISR.TIF = 1;
+    (void)data;
     close_seven_segment();
     show_seven_segment(segIdx, segDigit[segIdx]);
     segIdx = (segIdx + 1) & 0x03;
@@ -271,7 +294,8 @@ static void stop_turn_timer(void)
 static void Init_Timer0(void)
 {
     DrvTIMER_Init();
-    DrvTIMER_Open(E_TMR0, 400, E_PERIODIC_MODE);
+    DrvTIMER_Open(E_TMR0, TIMER_HZ, E_PERIODIC_MODE);
+    DrvTIMER_SetTimerEvent(E_TMR0, 1, Timer0_Tick, 0);   /* 每次中斷都呼叫 */
     DrvTIMER_EnableInt(E_TMR0);
     DrvTIMER_Start(E_TMR0);
 }
@@ -285,28 +309,32 @@ static void update_score(void)
 }
 
 /* ============================================================
- * 蜂鳴器：硬體 PWM4 驅動 (GPB11)
+ * 蜂鳴器 (GPB11)：用 GPIO 輸出方波產生音高，Low = 響、High = 停
+ * 結束時一定拉回 High，確保不會一直響
  * ============================================================ */
 static void buzzer_init(void)
 {
-    DrvPWM_Open();
-    DrvGPIO_InitFunction(E_FUNC_PWM4);
-    DrvPWM_SetTimerCounter(E_PWM0, 0);
+    DrvGPIO_Open(E_GPB, 11, E_IO_OUTPUT);
+    DrvGPIO_SetBit(E_GPB, 11);
 }
 
 static void play_tone(uint32_t freq, uint32_t ms)
 {
-    if (freq == 0) {
-        DrvPWM_Disable(E_PWM4);
-        DrvSYS_Delay(ms * 1000);
+    uint32_t half, cycles, i;
+    if (freq == 0) {                       /* 休止符 */
+        DrvGPIO_SetBit(E_GPB, 11);
+        delay_us(ms * 1000);
         return;
     }
-    DrvPWM_SetTimerClk(E_PWM4, 1);
-    DrvPWM_SetTimerFreq(E_PWM4, freq);
-    DrvPWM_SetTimerDuty(E_PWM4, 50);
-    DrvPWM_Enable(E_PWM4);
-    DrvSYS_Delay(ms * 1000);
-    DrvPWM_Disable(E_PWM4);
+    half   = 500000UL / freq;              /* 半週期 (us) */
+    cycles = freq * ms / 1000UL;
+    for (i = 0; i < cycles; i++) {
+        DrvGPIO_ClrBit(E_GPB, 11);
+        DrvSYS_Delay(half);
+        DrvGPIO_SetBit(E_GPB, 11);
+        DrvSYS_Delay(half);
+    }
+    DrvGPIO_SetBit(E_GPB, 11);
 }
 
 /* ============================================================
@@ -391,10 +419,10 @@ static uint8_t read_key_once(void)
 {
     uint8_t k = ScanKey();
     if (k == 0) return 0;
-    DrvSYS_Delay(20000);
+    delay_us(20000);
     if (ScanKey() != k) return 0;
-    while (ScanKey() != 0) DrvSYS_Delay(1000);
-    DrvSYS_Delay(20000);
+    while (ScanKey() != 0) delay_us(1000);
+    delay_us(20000);
     check_cheat_sequence(k);
     return k;
 }
@@ -408,7 +436,7 @@ static uint8_t get_key(void)
         seedCnt++;
         k = read_key_once();
         if (k != 0) return k;
-        DrvSYS_Delay(1000);
+        delay_us(1000);
     }
 }
 
@@ -512,7 +540,7 @@ static uint8_t get_key_timed(void)
         seedCnt++;
         k = read_key_once();
         if (k != 0) return k;
-        DrvSYS_Delay(1000);
+        delay_us(1000);
     }
 }
 
@@ -756,7 +784,7 @@ static void show_menu(void)
 
     stop_turn_timer();
     rgb_set(RGB_OFF);
-    DrvSYS_Delay(200000);   /* 等按鈕彈跳結束再清旗標 */
+    delay_us(200000);   /* 等按鈕彈跳結束再清旗標 */
     menuRequest = 0;
     draw_main_menu();
 
@@ -812,7 +840,7 @@ static uint8_t human_turn(uint8_t who)
         draw_board_gui("TIME UP!", -1);
         play_tone(330, 150);
         play_tone(220, 300);
-        DrvSYS_Delay(500000);
+        delay_us(500000);
         return MOVE_TIMEOUT;
     }
     play_tone(who == USER ? 1500 : 1000, 30); /* 落子音效 */
@@ -840,7 +868,7 @@ static void play_round(int userFirst)
             if (gameMode == MODE_PVE) {
                 rgb_set(RGB_BLUE);
                 draw_board_gui("THINKING", -1);
-                DrvSYS_Delay(400000);
+                delay_us(400000);
 
                 m = robot_move();
                 if (m >= 0 && m < 9) {
@@ -850,11 +878,11 @@ static void play_round(int userFirst)
 
                     /* 剛下的格子閃爍兩次提示 */
                     draw_board_gui("CPU MOVED", m);
-                    DrvSYS_Delay(120000);
+                    delay_us(120000);
                     draw_board_gui("CPU MOVED", -1);
-                    DrvSYS_Delay(120000);
+                    delay_us(120000);
                     draw_board_gui("CPU MOVED", m);
-                    DrvSYS_Delay(120000);
+                    delay_us(120000);
                     draw_board_gui("CPU MOVED", -1);
                 }
             } else {
@@ -876,7 +904,7 @@ static void play_round(int userFirst)
             update_score();
             update_streak_leds();
 
-            DrvSYS_Delay(1000000);
+            delay_us(1000000);
 
             if (winStreak == 4) {
                 play_tone(1047, 100); play_tone(1319, 100);
@@ -899,7 +927,7 @@ static void play_round(int userFirst)
             update_streak_leds();
 
             rgb_set(RGB_RED);
-            DrvSYS_Delay(800000);
+            delay_us(800000);
             play_tone(330, 250);
             play_tone(262, 500);
 
@@ -910,7 +938,7 @@ static void play_round(int userFirst)
         if (board_full()) {
             draw_board_gui("DRAW", -1);
             rgb_set(RGB_OFF);
-            DrvSYS_Delay(800000);
+            delay_us(800000);
             show_status("PRESS KEY");
             break;
         }
@@ -944,6 +972,11 @@ int main(void)
         DrvGPIO_Open(E_GPA, i, E_IO_OUTPUT);
         DrvGPIO_SetBit(E_GPA, i);
     }
+
+    /* 七段顯示器：段 GPE0~7、位 GPC4~7 */
+    for (i = 0; i < 8; i++) DrvGPIO_Open(E_GPE, i, E_IO_OUTPUT);
+    for (i = 4; i < 8; i++) DrvGPIO_Open(E_GPC, i, E_IO_OUTPUT);
+    close_seven_segment();
 
     /* 連勝 LED (GPC12~15) */
     for (i = 12; i <= 15; i++) {
